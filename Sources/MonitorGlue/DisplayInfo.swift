@@ -77,7 +77,21 @@ enum DisplayInfo {
     static func records(for displays: [LiveDisplay]) -> [DisplayInfoRecord] {
         managedDisplays(displays).map {
             DisplayInfoRecord(uuid: $0.uuid, localizedName: $0.localizedName,
-                              widthPx: $0.widthPx, heightPx: $0.heightPx)
+                              widthPx: $0.widthPx, heightPx: $0.heightPx,
+                              originX: $0.bounds.origin.x, originY: $0.bounds.origin.y)
         }
+    }
+
+    /// Where the external monitors sit relative to the laptop screen: "left", "right", "above"
+    /// or "below". Nil with no monitor, or with the lid closed.
+    static func placement(of displays: [LiveDisplay]) -> String? {
+        guard let builtIn = displays.first(where: { $0.isBuiltin })?.bounds else { return nil }
+        let externals = displays.filter { !$0.isBuiltin }.map(\.bounds)
+        guard let first = externals.first else { return nil }
+        let monitors = externals.dropFirst().reduce(first) { $0.union($1) }
+        // CG coordinates grow downwards.
+        if monitors.maxY <= builtIn.minY + 1 { return "above" }
+        if monitors.minY >= builtIn.maxY - 1 { return "below" }
+        return monitors.midX < builtIn.midX ? "left" : "right"
     }
 }

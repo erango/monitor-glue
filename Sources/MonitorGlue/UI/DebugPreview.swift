@@ -15,6 +15,7 @@ enum DebugPreview {
         if what == "glyph" { dumpMenuBarGlyph(); return }
         if what == "diag" { diag(); return }
         if what == "decodetest" { decodeTest(); return }
+        if what == "desktest" { deskTest(); return }
         if what == "sandboxprobe" { sandboxProbe(); return }
         if what == "bugurl" {
             let url = BugReport.previewURL()
@@ -127,7 +128,7 @@ enum DebugPreview {
         seedSampleData()
         if what == "menu" { Permissions.shared._setPreviewTrusted(true) }
         if let v = ProcessInfo.processInfo.environment["MG_UPDATE"] { Updater.shared._setPreviewAvailable(v) }
-        AppModel.shared.currentSetKey = "UUID-DELL"
+        AppModel.shared.currentSetKey = ProcessInfo.processInfo.environment["MG_CURRENT"] ?? "UUID-DESK-A"
         AppModel.shared.refreshStatus()
         // Sample status counts (no live displays in the harness).
         func sampleStatus() {
@@ -172,8 +173,33 @@ enum DebugPreview {
                 win("com.apple.Terminal", "Terminal", "UUID-HOME", "swift build", 0, 2600, 1100, 1200, 700),
             ]
         )
+        // Hot-desking: four desks with the same monitor, the first one in use.
+        let day: TimeInterval = 24 * 60 * 60
+        let now = Date()
+        func desk(_ key: String, _ seen: Date, _ placement: String, name: String? = nil, started: Bool = false) -> MonitorSetRecord {
+            MonitorSetRecord(
+                key: key,
+                displays: [DisplayInfoRecord(uuid: key, localizedName: "DELL P2720DC", widthPx: 2560, heightPx: 1440,
+                                             originX: placement == "left" ? -2560 : 1512, originY: 0)],
+                lastSeen: seen,
+                windows: [
+                    win("com.apple.Safari", "Safari", key, "Pull requests · GitHub", 0, 0, 25, 1280, 1415),
+                    win("com.apple.Safari", "Safari", key, "Monitor Glue — Docs", 1, 1280, 25, 1280, 1415),
+                    win("com.tinyspeck.slackmacgap", "Slack", key, "Bizzabo", 0, 200, 120, 1400, 1000),
+                    win("com.apple.Terminal", "Terminal", key, "swift build", 0, 600, 300, 1200, 800),
+                ],
+                placement: placement, name: name, seededFrom: started ? "UUID-DESK-B" : nil)
+        }
+        let desks = [
+            desk("UUID-DESK-A", now.addingTimeInterval(-600), "left", started: true),
+            desk("UUID-DESK-B", now.addingTimeInterval(-2 * day), "above"),
+            desk("UUID-DESK-C", now.addingTimeInterval(-7 * day), "right", name: "Home office"),
+            desk("UUID-DESK-D", now.addingTimeInterval(-14 * day), "left", started: true),
+        ]
+        var all = [setA.key: setA, setB.key: setB]
+        for d in desks { all[d.key] = d }
         LayoutStore.shared.injectForPreview(LayoutStoreData(
-            monitorSets: [setA.key: setA, setB.key: setB],
+            monitorSets: all,
             excludedApps: ["com.tinyspeck.slackmacgap"]   // one app showing the exclusion badge
         ))
     }
@@ -188,12 +214,84 @@ enum DebugPreview {
         win.title = "Monitor Glue"
         win.styleMask = [.titled, .closable, .resizable, .fullSizeContentView]
         win.titlebarAppearsTransparent = true
+        if ProcessInfo.processInfo.environment["MG_APPEARANCE"] == "dark" {
+            win.appearance = NSAppearance(named: .darkAqua)
+        }
         placeOnBuiltIn(win)
     }
 
     /// Guard the on-disk migration: a layouts.json written before the exclusion list existed has
     /// no `excludedApps` key, and must still load rather than be discarded as unreadable — which
     /// would silently forget every remembered window.
+    /// The rules for starting a new desk from one with the same monitors.
+    @MainActor private static func deskTest() {
+        var out = ""
+        func check(_ name: String, _ ok: Bool) { out += "\(ok ? "PASS" : "FAIL")  \(name)\n" }
+        let t0 = Date(timeIntervalSince1970: 1_790_000_000)
+        func mon(_ uuid: String, _ model: String = "DELL P2720DC", x: Double? = 0, y: Double? = 0) -> DisplayInfoRecord {
+            DisplayInfoRecord(uuid: uuid, localizedName: model, widthPx: 2560, heightPx: 1440, originX: x, originY: y)
+        }
+        func win(_ app: String, on uuid: String, _ x: Double) -> WindowLayout {
+            WindowLayout(appBundleID: app, appName: app, displayUUID: uuid, windowTitle: "", windowIndex: 0,
+                         x: x, y: 25, width: 800, height: 600, updatedAt: t0)
+        }
+        func set(_ monitors: [DisplayInfoRecord], _ windows: [WindowLayout], seen: Date = t0) -> MonitorSetRecord {
+            MonitorSetRecord(key: monitors.map(\.uuid).sorted().joined(separator: "|"), displays: monitors,
+                             lastSeen: seen, windows: windows)
+        }
+
+        // One monitor, new desk: windows move to the new UUID, laptop windows to this laptop.
+        let old = set([mon("A")], [win("safari", on: "A", 10), win("mail", on: "LAPTOP-OLD", 20)])
+        let new = DeskMatching.startingLayout(for: "B", current: [mon("B")], builtInUUID: "LAPTOP",
+                                              placement: "left", from: [old], now: t0.addingTimeInterval(60))
+        check("single monitor matched by model", new != nil)
+        check("window moved to new monitor", new?.windows.first { $0.appBundleID == "safari" }?.displayUUID == "B")
+        check("laptop window moved to this laptop", new?.windows.first { $0.appBundleID == "mail" }?.displayUUID == "LAPTOP")
+        check("marked as started from the old desk", new?.seededFrom == old.key)
+        check("windows dated now", new?.windows.allSatisfy { $0.updatedAt == t0.addingTimeInterval(60) } == true)
+
+        // Lid closed: laptop windows are left out rather than put on a monitor.
+        let closed = DeskMatching.startingLayout(for: "B", current: [mon("B")], builtInUUID: nil,
+                                                 placement: nil, from: [old], now: t0)
+        check("lid closed drops laptop windows", closed?.windows.count == 1)
+
+        // A different model or resolution never matches.
+        var lg = mon("C"); lg.localizedName = "LG HDR 4K"
+        check("other model not matched", DeskMatching.startingLayout(for: "C", current: [lg], builtInUUID: nil, placement: nil, from: [old], now: t0) == nil)
+        var hiRes = mon("D"); hiRes.widthPx = 3840
+        check("other resolution not matched", DeskMatching.startingLayout(for: "D", current: [hiRes], builtInUUID: nil, placement: nil, from: [old], now: t0) == nil)
+
+        // Two of the same monitor: paired by position, left with left.
+        let pair = set([mon("L1", x: -2560), mon("R1", x: 0)], [win("left-app", on: "L1", 5), win("right-app", on: "R1", 6)])
+        let pairNew = DeskMatching.startingLayout(for: "L2|R2", current: [mon("R2", x: 1512), mon("L2", x: -1048)],
+                                                  builtInUUID: nil, placement: nil, from: [pair], now: t0)
+        check("two identical monitors paired left to left", pairNew?.windows.first { $0.appBundleID == "left-app" }?.displayUUID == "L2")
+        check("two identical monitors paired right to right", pairNew?.windows.first { $0.appBundleID == "right-app" }?.displayUUID == "R2")
+
+        // Positions unknown (saved before 1.5): two identical monitors would be a guess.
+        let legacyPair = set([mon("L1", x: nil, y: nil), mon("R1", x: nil, y: nil)], [])
+        check("unknown positions not guessed", DeskMatching.startingLayout(for: "L2|R2", current: [mon("L2", x: 0), mon("R2", x: 2560)], builtInUUID: nil, placement: nil, from: [legacyPair], now: t0) == nil)
+        // ...but a single monitor without a position still matches.
+        check("single legacy monitor still matched", DeskMatching.startingLayout(for: "B", current: [mon("B")], builtInUUID: nil, placement: nil, from: [set([mon("A", x: nil, y: nil)], [])], now: t0) != nil)
+
+        // The most recent desk with the same monitors is the one copied.
+        let older = set([mon("O")], [win("old", on: "O", 1)], seen: t0)
+        let newer = set([mon("N")], [win("new", on: "N", 1)], seen: t0.addingTimeInterval(3600))
+        let picked = DeskMatching.startingLayout(for: "X", current: [mon("X")], builtInUUID: nil, placement: nil, from: [older, newer], now: t0)
+        check("copies the most recent desk", picked?.seededFrom == "N")
+
+        // The laptop screen alone is never grouped or matched.
+        check("built-in key not matched", DeskMatching.startingLayout(for: "builtin:Z", current: [mon("Z")], builtInUUID: nil, placement: nil, from: [old], now: t0) == nil)
+
+        // Old documents still decode, with the new fields empty.
+        let legacy = #"{"monitorSets":{"k":{"key":"k","displays":[{"uuid":"A","localizedName":"X","widthPx":1,"heightPx":1}],"lastSeen":"2026-01-01T00:00:00Z","windows":[]}}}"#
+        let decoder = JSONDecoder(); decoder.dateDecodingStrategy = .iso8601
+        let decoded = try? decoder.decode(LayoutStoreData.self, from: Data(legacy.utf8))
+        check("1.4 document decodes", decoded?.monitorSets["k"]?.displays.first?.originX == nil && decoded?.monitorSets["k"]?.name == nil)
+
+        write(out); NSApp.terminate(nil)
+    }
+
     @MainActor private static func decodeTest() {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601

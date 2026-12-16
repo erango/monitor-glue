@@ -36,6 +36,10 @@ puts them back — right monitor, right position, right size — the moment you 
   moment you unlock.
 - **Respects your changes.** Resize a window on the monitor and that becomes its new place.
   Drag a window to the laptop screen and it stays there — it won't be yanked back.
+- **Works at shared desks.** If you sit at a different desk every day and the monitors are the
+  same model, a desk you have never used starts from the layout of the last one you used. Each
+  desk then keeps its own layout, and the manager groups them under the monitor model. Turn
+  it off with **Recognize Monitors by Model** in the menu.
 - **Leaves the apps you name alone.** Right-click an app in the manager and choose
   **Don't Move Windows**. Its position is still remembered, but its windows are never moved;
   choose it again to hand the app back.
@@ -89,6 +93,12 @@ windows — never their contents. Everything else stays on your Mac:
   under — so a home monitor and an office monitor never share a layout. Each layout
   covers every window, on the monitors and on the laptop screen; with no monitor attached, the
   built-in display gets a layout of its own.
+- **A set of monitors never seen before is matched by model.** If an earlier layout has the
+  same monitor models at the same resolutions, the new one starts as a copy of the most recent
+  such layout. Two identical monitors are told apart by position, left to right. A known set of
+  monitors always matches by UUID first, so this never changes a layout you already have. Only
+  the three most recent desks started this way are kept per model, unless you return to one
+  or name it.
 - **Positions are stored relative to the monitor's own origin.** macOS often brings a display
   back at a different place in its arrangement; relative coordinates still land correctly.
 - **Windows are read and moved with the Accessibility API**, matched back to saved entries by

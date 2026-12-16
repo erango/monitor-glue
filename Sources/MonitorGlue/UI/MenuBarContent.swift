@@ -11,6 +11,7 @@ struct MenuBarContent: View {
     @Environment(\.openWindow) private var openWindow
     @AppStorage(MenuBarIconStyle.defaultsKey) private var iconStyle = MenuBarIconStyle.default
     @ObservedObject private var updater = Updater.shared
+    @AppStorage(DeskMatching.defaultsKey) private var recognizeByModel = true
 
     var body: some View {
         if let version = updater.availableVersion {
@@ -54,6 +55,12 @@ struct MenuBarContent: View {
         Toggle("Check for Updates Automatically", isOn: Binding(
             get: { Updater.shared.automaticallyChecks },
             set: { Updater.shared.automaticallyChecks = $0 }))
+        // For hot-desking: monitors never seen before start from the last desk with the same
+        // models. The second Text is the item's subtitle.
+        Toggle(isOn: $recognizeByModel) {
+            Text("Recognize Monitors by Model")
+            Text("New desks start from your last layout")
+        }
         Picker("Menu Bar Icon", selection: $iconStyle) {
             ForEach(MenuBarIconStyle.allCases) { style in
                 Label {

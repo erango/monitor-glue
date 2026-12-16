@@ -89,7 +89,7 @@ final class AppModel: ObservableObject {
         currentSetKey = watcher.currentKey
         LayoutCapturer.shared.currentSetKey = currentSetKey
 
-        let known = !currentSetKey.isEmpty && LayoutStore.shared.record(for: currentSetKey) != nil
+        let known = prepareLayout(for: currentSetKey)
         let names = DisplayInfo.externalDisplays().map { $0.localizedName }.joined(separator: " + ")
         Log.write("LAUNCHED → \(DisplayInfo.isBuiltInOnly(currentSetKey) ? "built-in display" : names) known=\(known)")
 
@@ -219,11 +219,33 @@ final class AppModel: ObservableObject {
     private func handleSetChange(_ key: String) {
         currentSetKey = key
         LayoutCapturer.shared.currentSetKey = key
-        let known = !key.isEmpty && LayoutStore.shared.record(for: key) != nil
+        let known = prepareLayout(for: key)
         let names = DisplayInfo.externalDisplays().map { $0.localizedName }.joined(separator: " + ")
         Log.write("DISPLAY SET CHANGED → \(DisplayInfo.isBuiltInOnly(key) ? "built-in display" : names) key=\(key.prefix(8)) known=\(known)")
         if known { restoreWithRetries(key) }
         refreshStatus()
+    }
+
+    /// Whether there is a layout to restore for these displays. A known desk is used as it is;
+    /// monitors never seen before start from the last desk with the same models, if any
+    /// (see `DeskMatching`).
+    private func prepareLayout(for key: String) -> Bool {
+        guard !key.isEmpty else { return false }
+        if LayoutStore.shared.record(for: key) != nil {
+            LayoutStore.shared.noteReturned(to: key)
+            return true
+        }
+        guard DeskMatching.isEnabled else { return false }
+        let live = DisplayInfo.liveDisplays()
+        guard let started = DeskMatching.startingLayout(
+            for: key, current: DisplayInfo.records(for: live),
+            builtInUUID: live.first(where: { $0.isBuiltin })?.uuid,
+            placement: DisplayInfo.placement(of: live),
+            from: LayoutStore.shared.allSets(), now: Date())
+        else { return false }
+        LayoutStore.shared.insertStartedDesk(started)
+        Log.write("NEW DESK → \(started.label): starting from the last desk with the same monitors (\(started.windows.count) window(s))")
+        return true
     }
 
     /// Restore repeatedly after a display connects, until the saved layout is actually on

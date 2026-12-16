@@ -8,6 +8,11 @@ struct DisplayInfoRecord: Codable, Hashable {
     var localizedName: String
     var widthPx: Int
     var heightPx: Int
+    /// Top-left corner in the display arrangement (global points). Tells two monitors of the
+    /// same model apart - left one, right one - when a desk is matched by model. Missing in
+    /// layouts saved before 1.5.
+    var originX: Double? = nil
+    var originY: Double? = nil
 }
 
 /// A remembered window's saved frame on a specific external display.
@@ -40,6 +45,15 @@ struct MonitorSetRecord: Codable, Identifiable {
     var displays: [DisplayInfoRecord]
     var lastSeen: Date
     var windows: [WindowLayout]
+    /// Where the monitors stood relative to the laptop screen ("left", "right", "above",
+    /// "below"), shown to tell desks with the same monitors apart. Nil with the lid closed.
+    var placement: String? = nil
+    /// A name the user gave this desk in the Manager.
+    var name: String? = nil
+    /// Set when this layout was started from another desk with the same monitor models (its
+    /// key). Such desks are pruned to the most recent few; the mark is cleared once the user
+    /// comes back to the desk or names it, which makes it a desk of their own.
+    var seededFrom: String? = nil
 
     /// Human label like "DELL U2720Q + LG HDR 4K".
     var label: String {
@@ -147,11 +161,13 @@ final class LayoutStore {
     /// Merges rather than replaces. A snapshot only sees the windows that are open right now,
     /// so replacing wholesale would forget every app that is currently closed. Entries not in
     /// this snapshot are kept as they were, and are what an app gets back when it reopens.
-    func upsert(setKey: String, displays: [DisplayInfoRecord], windows: [WindowLayout]) {
+    func upsert(setKey: String, displays: [DisplayInfoRecord], placement: String?,
+                windows: [WindowLayout]) {
         queue.sync {
             var record = data.monitorSets[setKey]
                 ?? MonitorSetRecord(key: setKey, displays: displays, lastSeen: Date(), windows: [])
             record.displays = displays
+            record.placement = placement ?? record.placement   // lid closed: keep what we knew
             record.lastSeen = Date()
 
             // Key by app + window index, which is how restore matches them back up.
@@ -211,6 +227,11 @@ final class LayoutStore {
         save()
     }
 
+    func deleteSets(keys: [String]) {
+        queue.sync { for key in keys { data.monitorSets[key] = nil } }
+        save()
+    }
+
     func deleteWindow(setKey: String, windowID: String) {
         queue.sync {
             guard var record = data.monitorSets[setKey] else { return }
@@ -224,6 +245,59 @@ final class LayoutStore {
         queue.sync {
             guard var record = data.monitorSets[setKey] else { return }
             record.windows.removeAll { $0.appBundleID == bundleID }
+            data.monitorSets[setKey] = record
+        }
+        save()
+    }
+
+    // MARK: - Desks (layouts matched by monitor model)
+
+    /// Desks started from another desk that are kept per model, most recent first. A desk the
+    /// user came back to or named is never counted or pruned.
+    static let startedDesksKept = 3
+
+    /// Add a layout started from another desk with the same monitors, and prune older ones
+    /// started the same way, so a hot-desker does not collect a desk per day for ever.
+    func insertStartedDesk(_ record: MonitorSetRecord) {
+        var dropped: [MonitorSetRecord] = []
+        queue.sync {
+            data.monitorSets[record.key] = record
+            let signature = DeskMatching.signature(of: record)
+            let started = data.monitorSets.values
+                .filter { $0.seededFrom != nil && DeskMatching.signature(of: $0) == signature }
+                .sorted { $0.lastSeen > $1.lastSeen }
+            for old in started.dropFirst(LayoutStore.startedDesksKept) {
+                data.monitorSets[old.key] = nil
+                dropped.append(old)
+            }
+        }
+        save()
+        for old in dropped {
+            Log.write("forgot an older desk with \(old.label) (last seen \(old.lastSeen.formatted(date: .abbreviated, time: .shortened))): never returned to")
+        }
+    }
+
+    /// The user is back at a desk that was started from another one: after a real absence
+    /// (not a laptop unplugged over lunch), it is a desk they use, so keep it for good.
+    func noteReturned(to key: String, after absence: TimeInterval = 8 * 60 * 60) {
+        var kept = false
+        queue.sync {
+            guard var record = data.monitorSets[key], record.seededFrom != nil,
+                  Date().timeIntervalSince(record.lastSeen) > absence else { return }
+            record.seededFrom = nil
+            data.monitorSets[key] = record
+            kept = true
+        }
+        if kept { save(); Log.write("back at a desk with \(record(for: key)?.label ?? key) — keeping it") }
+    }
+
+    /// Name a desk; an empty name goes back to the date. Naming one keeps it for good.
+    func rename(setKey: String, to name: String) {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        queue.sync {
+            guard var record = data.monitorSets[setKey] else { return }
+            record.name = trimmed.isEmpty ? nil : trimmed
+            record.seededFrom = nil
             data.monitorSets[setKey] = record
         }
         save()

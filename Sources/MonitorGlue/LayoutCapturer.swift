@@ -107,6 +107,7 @@ final class LayoutCapturer {
         LayoutStore.shared.upsert(
             setKey: setKey,
             displays: DisplayInfo.records(for: displays),
+            placement: DisplayInfo.placement(of: displays),
             windows: layouts
         )
         Log.write("captured \(layouts.count) window(s) for \(managed.map { $0.localizedName }.joined(separator: " + "))")
