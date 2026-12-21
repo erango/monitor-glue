@@ -283,6 +283,34 @@ enum DebugPreview {
         // The laptop screen alone is never grouped or matched.
         check("built-in key not matched", DeskMatching.startingLayout(for: "builtin:Z", current: [mon("Z")], builtInUUID: nil, placement: nil, from: [old], now: t0) == nil)
 
+        // Spaces: capture merges by window number, and never overwrites a window that is open
+        // on a Space not shown.
+        func w(_ app: String, idx: Int, n: UInt32?, x: Double) -> WindowLayout {
+            WindowLayout(appBundleID: app, appName: app, displayUUID: "A", windowTitle: "", windowIndex: idx,
+                         x: x, y: 0, width: 100, height: 100, updatedAt: t0, windowNumber: n)
+        }
+        let later = t0.addingTimeInterval(60)
+        // Chrome has windows 11 (Space 1) and 22 (Space 2). On Space 2, window 22 is index 0.
+        let saved = [w("chrome", idx: 0, n: 11, x: 10), w("chrome", idx: 1, n: 22, x: 20)]
+        let onSpace2 = LayoutStore.merge(saved, captured: [w("chrome", idx: 0, n: 22, x: 25)], alive: [11, 22], now: later)
+        check("switching Space keeps the hidden window", onSpace2.first { $0.windowNumber == 11 }?.x == 10)
+        check("switching Space updates the shown window by number", onSpace2.first { $0.windowNumber == 22 }?.x == 25)
+        check("no duplicate entries", onSpace2.count == 2)
+        check("hidden window kept fresh for cleanup", onSpace2.first { $0.windowNumber == 11 }?.updatedAt == later)
+        // After a relaunch the numbers are new; the old entries' windows are gone, so the slot is reused.
+        let relaunched = LayoutStore.merge(saved, captured: [w("chrome", idx: 0, n: 33, x: 30)], alive: [33], now: later)
+        check("relaunch reuses the slot", relaunched.count == 2 && relaunched.first { $0.windowIndex == 0 }?.windowNumber == 33)
+        // A new window while the slot's window is open elsewhere is added, not written over it.
+        let added = LayoutStore.merge([w("chrome", idx: 0, n: 11, x: 10)], captured: [w("chrome", idx: 0, n: 44, x: 40)], alive: [11, 44], now: later)
+        check("new window added beside one on another Space", added.count == 2 && added.first { $0.windowNumber == 11 }?.x == 10)
+        // Layouts saved before window numbers merge by slot, as before.
+        let legacy1 = LayoutStore.merge([w("chrome", idx: 0, n: nil, x: 10)], captured: [w("chrome", idx: 0, n: 55, x: 50)], alive: [55], now: later)
+        check("legacy entry replaced by slot", legacy1.count == 1 && legacy1[0].windowNumber == 55)
+
+        // Matching: a saved window open on another Space is not guessed by index.
+        check("other-Space window detected", LayoutMatcher.isOnOtherSpace(w("chrome", idx: 0, n: 11, x: 0), alive: [11]))
+        check("closed window not on another Space", !LayoutMatcher.isOnOtherSpace(w("chrome", idx: 0, n: 11, x: 0), alive: [22]))
+
         // Old documents still decode, with the new fields empty.
         let legacy = #"{"monitorSets":{"k":{"key":"k","displays":[{"uuid":"A","localizedName":"X","widthPx":1,"heightPx":1}],"lastSeen":"2026-01-01T00:00:00Z","windows":[]}}}"#
         let decoder = JSONDecoder(); decoder.dateDecodingStrategy = .iso8601

@@ -99,6 +99,12 @@ windows — never their contents. Everything else stays on your Mac:
   monitors always matches by UUID first, so this never changes a layout you already have. Only
   the three most recent desks started this way are kept per model, unless you return to one
   or name it.
+- **Windows are told apart by their window number**, which stays the same while the app runs,
+  even on other Spaces. That keeps Spaces from mixing windows up: the Accessibility API only
+  lists the windows on the Spaces being shown, so a window's position in the list changes when
+  you switch Space. A window open on a hidden Space keeps its saved place, and is put back the
+  moment you switch to its Space. After an app relaunches, windows are matched by title and
+  order as before.
 - **Positions are stored relative to the monitor's own origin.** macOS often brings a display
   back at a different place in its arrangement; relative coordinates still land correctly.
 - **Windows are read and moved with the Accessibility API**, matched back to saved entries by

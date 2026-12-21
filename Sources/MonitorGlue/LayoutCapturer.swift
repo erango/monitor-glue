@@ -68,6 +68,32 @@ final class LayoutCapturer {
 
         let now = Date()
         heldApps = heldApps.filter { $0.value > now }
+        let layouts = snapshot(displays: displays, now: now)
+
+        guard !layouts.isEmpty else { return }
+
+        // Diff: skip the write if the layout is unchanged (ignore timestamps).
+        let hash = layouts.map { "\($0.appBundleID)\($0.windowIndex)\($0.displayUUID)\($0.x)\($0.y)\($0.width)\($0.height)" }
+            .joined().hashValue
+        // Skip unchanged snapshots, but still write about once a day: the write refreshes each
+        // window's "last seen" time, which is what keeps a window that simply never moves from
+        // being mistaken for a closed one by the 30-day cleanup.
+        guard hash != lastSnapshotHash || Date().timeIntervalSince(lastWrite) > 24 * 60 * 60 else { return }
+        lastSnapshotHash = hash
+        lastWrite = Date()
+
+        LayoutStore.shared.upsert(
+            setKey: setKey,
+            displays: DisplayInfo.records(for: displays),
+            placement: DisplayInfo.placement(of: displays),
+            windows: layouts,
+            alive: WindowManager.aliveWindowNumbers()
+        )
+        Log.write("captured \(layouts.count) window(s) for \(managed.map { $0.localizedName }.joined(separator: " + "))")
+    }
+
+    /// Every window the Accessibility API shows now, as layout entries.
+    private func snapshot(displays: [LiveDisplay], now: Date) -> [WindowLayout] {
         let live = WindowManager.currentWindows().filter { heldApps[$0.appBundleID] == nil }
         var layouts: [WindowLayout] = []
 
@@ -88,28 +114,10 @@ final class LayoutCapturer {
                 x: win.frame.origin.x - disp.bounds.origin.x,
                 y: win.frame.origin.y - disp.bounds.origin.y,
                 width: win.frame.size.width, height: win.frame.size.height,
-                updatedAt: now
+                updatedAt: now,
+                windowNumber: win.windowNumber
             ))
         }
-
-        guard !layouts.isEmpty else { return }
-
-        // Diff: skip the write if the layout is unchanged (ignore timestamps).
-        let hash = layouts.map { "\($0.appBundleID)\($0.windowIndex)\($0.displayUUID)\($0.x)\($0.y)\($0.width)\($0.height)" }
-            .joined().hashValue
-        // Skip unchanged snapshots, but still write about once a day: the write refreshes each
-        // window's "last seen" time, which is what keeps a window that simply never moves from
-        // being mistaken for a closed one by the 30-day cleanup.
-        guard hash != lastSnapshotHash || Date().timeIntervalSince(lastWrite) > 24 * 60 * 60 else { return }
-        lastSnapshotHash = hash
-        lastWrite = Date()
-
-        LayoutStore.shared.upsert(
-            setKey: setKey,
-            displays: DisplayInfo.records(for: displays),
-            placement: DisplayInfo.placement(of: displays),
-            windows: layouts
-        )
-        Log.write("captured \(layouts.count) window(s) for \(managed.map { $0.localizedName }.joined(separator: " + "))")
+        return layouts
     }
 }

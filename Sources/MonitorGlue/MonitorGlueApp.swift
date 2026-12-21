@@ -86,6 +86,7 @@ final class AppModel: ObservableObject {
         watcher.start()
         observeWakeEvents()
         observeAppLaunches()
+        observeSpaceChanges()
         currentSetKey = watcher.currentKey
         LayoutCapturer.shared.currentSetKey = currentSetKey
 
@@ -141,6 +142,25 @@ final class AppModel: ObservableObject {
             forName: NSNotification.Name("com.apple.screenIsUnlocked"), object: nil, queue: .main
         ) { [weak self] _ in
             self?.recheckLayout(reason: "screen unlocked")
+        }
+    }
+
+    /// The Accessibility API only sees windows on the Spaces being shown, so a restore cannot
+    /// place windows on the others; it notes them as waiting on another Space. Place those, and
+    /// only those, when their Space is shown - everything else stays where the user has it.
+    private func observeSpaceChanges() {
+        NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.activeSpaceDidChangeNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            guard let self else { return }
+            let key = self.currentSetKey
+            guard Permissions.shared.isTrusted, !key.isEmpty,
+                  !LayoutRestorer.waitingForSpace.isEmpty else { return }
+            // The Space switch animates; give its windows a moment to appear to Accessibility.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+                guard self.currentSetKey == key else { return }
+                LayoutRestorer.restore(setKey: key, enforce: false, onlyWaitingForSpace: true)
+            }
         }
     }
 
@@ -321,6 +341,7 @@ final class AppModel: ObservableObject {
 
     func restoreNow() {
         guard !currentSetKey.isEmpty else { return }
+        LayoutRestorer.beginCycle()
         LayoutRestorer.restore(setKey: currentSetKey)
     }
 
