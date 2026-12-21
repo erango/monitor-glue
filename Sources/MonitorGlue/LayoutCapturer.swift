@@ -68,7 +68,7 @@ final class LayoutCapturer {
 
         let now = Date()
         heldApps = heldApps.filter { $0.value > now }
-        let layouts = snapshot(displays: displays, now: now, skipHeld: true)
+        let layouts = snapshot(displays: displays, now: now)
 
         guard !layouts.isEmpty else { return }
 
@@ -82,44 +82,19 @@ final class LayoutCapturer {
         lastSnapshotHash = hash
         lastWrite = Date()
 
-        let frozen = LayoutStore.shared.record(for: setKey)?.isFrozen == true
         LayoutStore.shared.upsert(
             setKey: setKey,
             displays: DisplayInfo.records(for: displays),
             placement: DisplayInfo.placement(of: displays),
-            windows: layouts
+            windows: layouts,
+            alive: WindowManager.aliveWindowNumbers()
         )
-        if !frozen {
-            Log.write("captured \(layouts.count) window(s) for \(managed.map { $0.localizedName }.joined(separator: " + "))")
-        }
-    }
-
-    /// Freeze what is on screen now as the layout of the connected displays. Unlike capture
-    /// this runs regardless of a pending restore: the user decides that this is the layout.
-    /// - Returns: the number of windows frozen, nil if nothing could be read.
-    @discardableResult
-    func freezeNow() -> Int? {
-        guard AXIsProcessTrusted() else { return nil }
-        let displays = DisplayInfo.liveDisplays()
-        let setKey = DisplayInfo.monitorSetKey(for: displays)
-        guard !setKey.isEmpty else { return nil }
-        let layouts = snapshot(displays: displays, now: Date(), skipHeld: false)
-        guard !layouts.isEmpty else { return nil }
-        LayoutStore.shared.freeze(
-            setKey: setKey,
-            displays: DisplayInfo.records(for: displays),
-            placement: DisplayInfo.placement(of: displays),
-            windows: layouts
-        )
-        lastSnapshotHash = 0
-        let names = DisplayInfo.managedDisplays(displays).map { $0.localizedName }.joined(separator: " + ")
-        Log.write("FROZE \(layouts.count) window(s) for \(names) key=\(setKey.prefix(8))")
-        return layouts.count
+        Log.write("captured \(layouts.count) window(s) for \(managed.map { $0.localizedName }.joined(separator: " + "))")
     }
 
     /// Every window the Accessibility API shows now, as layout entries.
-    private func snapshot(displays: [LiveDisplay], now: Date, skipHeld: Bool) -> [WindowLayout] {
-        let live = WindowManager.currentWindows().filter { !skipHeld || heldApps[$0.appBundleID] == nil }
+    private func snapshot(displays: [LiveDisplay], now: Date) -> [WindowLayout] {
+        let live = WindowManager.currentWindows().filter { heldApps[$0.appBundleID] == nil }
         var layouts: [WindowLayout] = []
 
         // Every window on every display belongs to this layout, the laptop screen included:

@@ -38,7 +38,7 @@ enum LayoutMatcher {
         }
         // Open on a Space not shown: leave it for when that Space is shown.
         let elsewhere = Set(layouts.indices.filter { i in
-            assignment[i] == nil && layouts[i].windowNumber.map { alive.contains($0) } == true
+            assignment[i] == nil && isOnOtherSpace(layouts[i], alive: alive)
         })
 
         // Strongest signal first, across all layouts, so an early weak guess cannot steal the
@@ -67,6 +67,12 @@ enum LayoutMatcher {
             }
         }
         return assignment
+    }
+
+    /// A saved window that was not matched but whose window is still open: it sits on a Space
+    /// that is not shown, where the Accessibility API cannot see it.
+    static func isOnOtherSpace(_ layout: WindowLayout, alive: Set<UInt32>) -> Bool {
+        layout.windowNumber.map(alive.contains) ?? false
     }
 
     /// How a layout was matched, for the log.

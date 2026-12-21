@@ -21,10 +21,16 @@ enum LayoutRestorer {
     /// ever and re-applying it over whatever the user does.
     private static var lastAchieved = [String: CGRect]()
 
+    /// Saved windows this cycle found open on a Space that is not shown, by layout id. They are
+    /// placed when their Space is shown (`restoreWaitingForSpace`), and only they: re-applying
+    /// the whole layout on every Space switch would undo moves capture has not recorded yet.
+    private(set) static var waitingForSpace = Set<String>()
+
     /// Start a new restore cycle for a display change; forget what was placed in the last one.
     static func beginCycle() {
         placedThisCycle.removeAll()
         lastAchieved.removeAll()
+        waitingForSpace.removeAll()
     }
 
     /// Result of one restore pass. `missing` counts saved windows that had no open window to
@@ -44,8 +50,10 @@ enum LayoutRestorer {
     /// - Parameter enforce: re-apply saved frames even to windows already placed in this cycle.
     ///   True only for the first seconds after a display change, while macOS is still shuffling
     ///   windows; afterwards a placed window is left alone so resizing it actually sticks.
+    /// - Parameter onlyWaitingForSpace: place only the windows that were waiting on another
+    ///   Space, and only by window number - never a guess by title or index.
     @discardableResult
-    static func restore(setKey: String, enforce: Bool = true) -> Outcome {
+    static func restore(setKey: String, enforce: Bool = true, onlyWaitingForSpace: Bool = false) -> Outcome {
         guard AXIsProcessTrusted() else {
             Log.write("restore skipped — no Accessibility access")
             return Outcome()
@@ -68,14 +76,24 @@ enum LayoutRestorer {
 
         let restorable = record.windows.filter {
             displaysByUUID[$0.displayUUID] != nil && !excluded.contains($0.appBundleID)
+                && (!onlyWaitingForSpace || waitingForSpace.contains($0.id))
         }
-        let assignment = LayoutMatcher.match(restorable, to: live, alive: WindowManager.aliveWindowNumbers())
+        let alive = WindowManager.aliveWindowNumbers()
+        var assignment = LayoutMatcher.match(restorable, to: live, alive: alive)
+        if onlyWaitingForSpace {
+            assignment = assignment.filter { restorable[$0.key].windowNumber == $0.value.windowNumber }
+            for (i, layout) in restorable.enumerated()
+            where assignment[i] == nil && !LayoutMatcher.isOnOtherSpace(layout, alive: alive) {
+                waitingForSpace.remove(layout.id)   // closed since: nothing left to wait for
+            }
+        }
 
         // Retry passes are usually no-ops; log those as one line so real events stay visible.
         var details: [String] = []
         var alreadyInPlace = 0
         var moved = 0
         var pendingPlacements = 0
+        var onOtherSpace = 0
         for (i, layout) in restorable.enumerated() {
             guard let disp = displaysByUUID[layout.displayUUID] else { continue }
             // Saved coords are relative to the display origin → map to its current position.
@@ -83,15 +101,26 @@ enum LayoutRestorer {
                                 y: disp.bounds.origin.y + layout.y,
                                 width: layout.width, height: layout.height)
             guard let win = assignment[i] else {
+                // Open, but on a Space not shown: it can only be placed once that Space is
+                // shown (see AppModel's Space observer). Not missing - the app is not closed.
+                if LayoutMatcher.isOnOtherSpace(layout, alive: alive) {
+                    onOtherSpace += 1
+                    waitingForSpace.insert(layout.id)
+                    continue
+                }
                 details.append("  MISS \(layout.appName) idx=\(layout.windowIndex) '\(layout.windowTitle.prefix(28))' — no open window to place")
                 continue
             }
+            waitingForSpace.remove(layout.id)   // visible now, placed below
             // Past the settle phase, a window sitting on the built-in screen is there because
             // the user put it there - dragging a window to the laptop must stick even while
             // this cycle is still waiting on some other app. During the settle phase we do move
             // built-in windows, since that is exactly the pile macOS makes on reconnect.
             // (Only for a monitor layout: restoring the laptop layout moves windows *onto* it.)
-            if !enforce, !disp.isBuiltin, WindowManager.display(for: win, in: displays)?.isBuiltin == true {
+            // (Not for a window that was on another Space: macOS piled it on the laptop screen at
+            // reconnect like the rest, and this is the first time we can see it.)
+            if !enforce, !onlyWaitingForSpace, !disp.isBuiltin,
+               WindowManager.display(for: win, in: displays)?.isBuiltin == true {
                 details.append("  SKIP \(layout.appName) idx=\(layout.windowIndex) '\(win.title.prefix(24))' — user moved it to the built-in screen")
                 continue
             }
@@ -122,8 +151,7 @@ enum LayoutRestorer {
                 let settled = CGRect(x: actual.origin.x - disp.bounds.origin.x,
                                      y: actual.origin.y - disp.bounds.origin.y,
                                      width: actual.width, height: actual.height)
-                LayoutStore.shared.replaceFrame(setKey: setKey, bundleID: layout.appBundleID,
-                                                windowIndex: layout.windowIndex, with: settled)
+                LayoutStore.shared.replaceFrame(setKey: setKey, windowID: layout.id, with: settled)
                 note = " — app refused this frame; saving what it allows"
             } else {
                 lastAchieved[layout.id] = actual
@@ -132,7 +160,7 @@ enum LayoutRestorer {
             details.append("  \(ok ? "OK  " : "BAD ") \(layout.appName) idx=\(layout.windowIndex) via=\(LayoutMatcher.reason(layout, win)) '\(win.title.prefix(24))' want=\(str(target)) got=\(str(actual))\(note)")
         }
 
-        let missing = restorable.count - assignment.count
+        let missing = restorable.count - assignment.count - onOtherSpace
 
         // Collapse a run of identical attempts into one line plus a count.
         let signature = "\(setKey)|\(assignment.count)|\(moved)|\(missing)|\(details.count)"
@@ -151,7 +179,7 @@ enum LayoutRestorer {
         } else {
             Log.write("restore '\(record.label)': \(record.windows.count) saved, \(restorable.count) on present displays\(excludedWindowCount > 0 ? " (\(excludedWindowCount) left alone on the exclusion list)" : ""), \(assignment.count) matched, \(alreadyInPlace) already in place; AX reported \(live.count) window(s) across \(liveByBundle.count) app(s)")
             details.forEach { Log.write($0) }
-            Log.write("restore done: \(moved)/\(restorable.count) placed\(missing > 0 ? ", \(missing) still missing" : "")")
+            Log.write("restore done: \(moved)/\(restorable.count) placed\(missing > 0 ? ", \(missing) still missing" : "")\(onOtherSpace > 0 ? ", \(onOtherSpace) on another Space" : "")")
         }
         return Outcome(placed: moved, missing: missing, pendingPlacements: pendingPlacements)
     }
@@ -189,13 +217,16 @@ enum LayoutRestorer {
         let displaysByUUID = Dictionary(uniqueKeysWithValues: displays.map { ($0.uuid, $0) })
         let saved = record.windows.filter { $0.appBundleID == bundleID && displaysByUUID[$0.displayUUID] != nil }
         let live = WindowManager.currentWindows(bundleID: bundleID)
-        let assignment = LayoutMatcher.match(saved, to: live, alive: WindowManager.aliveWindowNumbers())
+        let alive = WindowManager.aliveWindowNumbers()
+        let assignment = LayoutMatcher.match(saved, to: live, alive: alive)
         let now = Date()
 
         for (i, layout) in saved.enumerated() {
             if let at = progress.placedAt[layout.id], now.timeIntervalSince(at) >= launchSettle { continue }
             guard let win = assignment[i], let disp = displaysByUUID[layout.displayUUID] else {
-                if progress.placedAt[layout.id] == nil { progress.waiting += 1 }
+                if progress.placedAt[layout.id] == nil, !LayoutMatcher.isOnOtherSpace(layout, alive: alive) {
+                    progress.waiting += 1
+                }
                 continue
             }
             let target = CGRect(x: disp.bounds.origin.x + layout.x, y: disp.bounds.origin.y + layout.y,

@@ -251,8 +251,7 @@ private struct LayoutContents: View {
 
     static func metaLine(_ set: MonitorSetRecord) -> String {
         let res = set.displays.map { "\($0.widthPx) × \($0.heightPx)" }.joined(separator: "  ·  ")
-        let frozen = set.frozenAt.map { "  ·  Frozen \($0.formatted(date: .abbreviated, time: .shortened))" } ?? ""
-        return "\(res)  ·  Last seen \(set.lastSeen.formatted(date: .abbreviated, time: .shortened))\(frozen)"
+        return "\(res)  ·  Last seen \(set.lastSeen.formatted(date: .abbreviated, time: .shortened))"
     }
 
     var body: some View {
@@ -542,7 +541,6 @@ private struct DeskGroupCard: View {
     /// repeating the day the title already shows.
     static func detail(_ desk: MonitorSetRecord, inUse: Bool) -> String {
         var parts: [String] = []
-        if desk.isFrozen { parts.append("frozen") }
         if let placement = placementText(desk) { parts.append(placement) }
         if !inUse {
             let time = desk.lastSeen.formatted(date: .omitted, time: .shortened)

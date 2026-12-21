@@ -62,8 +62,6 @@ final class AppModel: ObservableObject {
     @Published var currentSetLabel: String = ""
     @Published var currentSetWindowCount: Int = 0
     @Published var totalWindowsRemembered: Int = 0
-    /// When the layout of the connected displays was frozen; nil while it is captured continuously.
-    @Published var currentSetFrozenAt: Date?
 
     var isTracking: Bool { connectedExternalDisplays > 0 && Permissions.shared.isTrusted }
 
@@ -148,9 +146,8 @@ final class AppModel: ObservableObject {
     }
 
     /// The Accessibility API only sees windows on the Spaces being shown, so a restore cannot
-    /// place windows on the others. For a frozen layout, place them when their Space is shown.
-    /// One gentle pass (`enforce: false`): windows already placed in this cycle stay where the
-    /// user may have moved them since.
+    /// place windows on the others; it notes them as waiting on another Space. Place those, and
+    /// only those, when their Space is shown - everything else stays where the user has it.
     private func observeSpaceChanges() {
         NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.activeSpaceDidChangeNotification, object: nil, queue: .main
@@ -158,11 +155,11 @@ final class AppModel: ObservableObject {
             guard let self else { return }
             let key = self.currentSetKey
             guard Permissions.shared.isTrusted, !key.isEmpty,
-                  LayoutStore.shared.record(for: key)?.isFrozen == true,
-                  self.restorePendingKey != key else { return }
+                  !LayoutRestorer.waitingForSpace.isEmpty else { return }
+            // The Space switch animates; give its windows a moment to appear to Accessibility.
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
                 guard self.currentSetKey == key else { return }
-                LayoutRestorer.restore(setKey: key, enforce: false)
+                LayoutRestorer.restore(setKey: key, enforce: false, onlyWaitingForSpace: true)
             }
         }
     }
@@ -313,10 +310,7 @@ final class AppModel: ObservableObject {
             // shuffling windows. After that, respect windows already placed in this cycle so
             // resizing one actually sticks while we wait for some other app to reopen.
             let outcome = LayoutRestorer.restore(setKey: key, enforce: elapsed < 5)
-            // A frozen layout does not wait for windows that are not open: everything that is
-            // open is in place, so the restore is done. (Capture cannot overwrite it anyway.)
-            let frozen = LayoutStore.shared.record(for: key)?.isFrozen == true
-            if outcome.isComplete || (frozen && outcome.pendingPlacements == 0 && elapsed >= 5) {
+            if outcome.isComplete {
                 self.restorePendingKey = nil
                 // Layout is on screen — let capture take over again shortly.
                 LayoutCapturer.shared.suppressCapture(for: 2)
@@ -351,25 +345,6 @@ final class AppModel: ObservableObject {
         LayoutRestorer.restore(setKey: currentSetKey)
     }
 
-    /// Freeze the windows on screen as the layout of the connected displays.
-    func freeze() {
-        if let count = LayoutCapturer.shared.freezeNow() {
-            // A restore still running would now restore the new frozen layout; let it finish
-            // with that, and start the next cycle fresh.
-            LayoutRestorer.beginCycle()
-            Log.write("freeze: \(count) window(s); capture no longer changes this layout")
-        }
-        refreshStatus()
-    }
-
-    /// Back to continuous capture for the connected displays.
-    func unfreeze() {
-        guard !currentSetKey.isEmpty else { return }
-        LayoutStore.shared.unfreeze(setKey: currentSetKey)
-        Log.write("UNFROZE key=\(currentSetKey.prefix(8)); capture takes over again")
-        refreshStatus()
-    }
-
     func refreshStatus() {
         let sets = LayoutStore.shared.allSets()
         rememberedCount = sets.count
@@ -381,9 +356,7 @@ final class AppModel: ObservableObject {
         if let record = LayoutStore.shared.record(for: currentSetKey) {
             currentSetLabel = record.label
             currentSetWindowCount = record.windows.count
-            currentSetFrozenAt = record.frozenAt
         } else {
-            currentSetFrozenAt = nil
             currentSetLabel = DisplayInfo.managedDisplays(DisplayInfo.liveDisplays())
                 .map { $0.localizedName }.sorted().joined(separator: " + ")
             currentSetWindowCount = 0

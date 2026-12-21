@@ -17,7 +17,7 @@ struct DisplayInfoRecord: Codable, Hashable {
 
 /// A remembered window's saved frame on a specific external display.
 struct WindowLayout: Codable, Hashable, Identifiable {
-    var id: String { "\(appBundleID)#\(displayUUID)#\(windowIndex)#\(windowTitle)" }
+    var id: String { "\(appBundleID)#\(displayUUID)#\(windowIndex)#\(windowTitle)#\(windowNumber ?? 0)" }
 
     var appBundleID: String
     var appName: String
@@ -58,12 +58,6 @@ struct MonitorSetRecord: Codable, Identifiable {
     /// key). Such desks are pruned to the most recent few; the mark is cleared once the user
     /// comes back to the desk or names it, which makes it a desk of their own.
     var seededFrom: String? = nil
-    /// Set when the user froze this layout: it is then kept exactly as frozen. Capture no
-    /// longer changes it, restore puts windows back to it, and saved windows that are not
-    /// open are skipped instead of holding a restore open.
-    var frozenAt: Date? = nil
-
-    var isFrozen: Bool { frozenAt != nil }
 
     /// Human label like "DELL U2720Q + LG HDR 4K".
     var label: String {
@@ -146,8 +140,6 @@ final class LayoutStore {
     static let staleAfter: TimeInterval = 30 * 24 * 60 * 60
 
     private static func pruned(_ record: MonitorSetRecord) -> MonitorSetRecord {
-        // A frozen layout is the user's explicit choice; it is never thinned out.
-        guard !record.isFrozen else { return record }
         var record = record
         let before = record.windows.count
         record.windows.removeAll { record.lastSeen.timeIntervalSince($0.updatedAt) > staleAfter }
@@ -173,8 +165,14 @@ final class LayoutStore {
     /// Merges rather than replaces. A snapshot only sees the windows that are open right now,
     /// so replacing wholesale would forget every app that is currently closed. Entries not in
     /// this snapshot are kept as they were, and are what an app gets back when it reopens.
+    ///
+    /// Spaces: the Accessibility API only lists windows on the Spaces being shown, so an app's
+    /// window index changes when you switch Space. A captured window therefore replaces the
+    /// entry with its own window number first. Only failing that does it take the entry at its
+    /// app and index - and never one whose window is still open (`alive`) on a Space not
+    /// shown, which would overwrite that window's place with this one's.
     func upsert(setKey: String, displays: [DisplayInfoRecord], placement: String?,
-                windows: [WindowLayout]) {
+                windows: [WindowLayout], alive: Set<UInt32> = []) {
         queue.sync {
             var record = data.monitorSets[setKey]
                 ?? MonitorSetRecord(key: setKey, displays: displays, lastSeen: Date(), windows: [])
@@ -182,69 +180,52 @@ final class LayoutStore {
             record.placement = placement ?? record.placement   // lid closed: keep what we knew
             record.lastSeen = Date()
 
-            // Frozen: the desk is still in use (lastSeen), but its windows stay as frozen.
-            guard !record.isFrozen else {
-                data.monitorSets[setKey] = record
-                return
-            }
-
-            // Key by app + window index, which is how restore matches them back up.
-            func slot(_ w: WindowLayout) -> String { "\(w.appBundleID)#\(w.windowIndex)" }
-            var merged = record.windows
-            for captured in windows {
-                if let existing = merged.firstIndex(where: { slot($0) == slot(captured) }) {
-                    merged[existing] = captured
-                } else {
-                    merged.append(captured)
-                }
-            }
+            let merged = LayoutStore.merge(record.windows, captured: windows, alive: alive, now: Date())
             record.windows = merged
             data.monitorSets[setKey] = LayoutStore.pruned(record)
         }
         save()
     }
 
+    /// The merge behind `upsert`, separate so it can be tested without touching the file.
+    static func merge(_ saved: [WindowLayout], captured windows: [WindowLayout],
+                      alive: Set<UInt32>, now: Date) -> [WindowLayout] {
+        func slot(_ w: WindowLayout) -> String { "\(w.appBundleID)#\(w.windowIndex)" }
+        func isOpen(_ w: WindowLayout) -> Bool { w.windowNumber.map(alive.contains) ?? false }
+        var merged = saved
+        var replaced = Set<Int>()
+        for captured in windows {
+            let sameWindow = captured.windowNumber.flatMap { n in
+                merged.indices.first { !replaced.contains($0) && merged[$0].windowNumber == n }
+            }
+            let sameSlot = merged.indices.first {
+                !replaced.contains($0) && slot(merged[$0]) == slot(captured) && !isOpen(merged[$0])
+            }
+            if let i = sameWindow ?? sameSlot {
+                merged[i] = captured
+                replaced.insert(i)
+            } else {
+                merged.append(captured)
+                replaced.insert(merged.count - 1)
+            }
+        }
+        // Windows open on a Space not shown are still in use: keep them from looking stale to
+        // the 30-day cleanup.
+        for i in merged.indices where !replaced.contains(i) && isOpen(merged[i]) {
+            merged[i].updatedAt = now
+        }
+        return merged
+    }
+
     /// Record the frame a window actually ended up with, when the app refused the saved one
     /// (Slack will not go below its minimum width, for example). Without this the app would
     /// keep trying to apply a size that can never be reached.
-    func replaceFrame(setKey: String, bundleID: String, windowIndex: Int, with frame: CGRect) {
+    func replaceFrame(setKey: String, windowID: String, with frame: CGRect) {
         queue.sync {
             guard var record = data.monitorSets[setKey] else { return }
-            guard let i = record.windows.firstIndex(where: {
-                $0.appBundleID == bundleID && $0.windowIndex == windowIndex
-            }) else { return }
+            guard let i = record.windows.firstIndex(where: { $0.id == windowID }) else { return }
             record.windows[i].frame = frame
             record.windows[i].updatedAt = Date()
-            data.monitorSets[setKey] = record
-        }
-        save()
-    }
-
-    // MARK: - Freeze
-
-    /// Freeze the layout of a monitor set: replace its saved windows with exactly the ones on
-    /// screen now (no merge, so windows that are closed or gone are dropped) and stop capture
-    /// from changing it. Freezing again replaces the frozen layout.
-    func freeze(setKey: String, displays: [DisplayInfoRecord], placement: String?,
-                windows: [WindowLayout]) {
-        queue.sync {
-            var record = data.monitorSets[setKey]
-                ?? MonitorSetRecord(key: setKey, displays: displays, lastSeen: Date(), windows: [])
-            record.displays = displays
-            record.placement = placement ?? record.placement
-            record.lastSeen = Date()
-            record.windows = windows
-            record.frozenAt = Date()
-            data.monitorSets[setKey] = record
-        }
-        save()
-    }
-
-    /// Back to continuous capture. The frozen windows stay as the starting point.
-    func unfreeze(setKey: String) {
-        queue.sync {
-            guard var record = data.monitorSets[setKey] else { return }
-            record.frozenAt = nil
             data.monitorSets[setKey] = record
         }
         save()
