@@ -30,6 +30,10 @@ struct WindowLayout: Codable, Hashable, Identifiable {
     var width: Double
     var height: Double
     var updatedAt: Date
+    /// The window's number in the window server (`CGWindowID`) when it was saved. It stays the
+    /// same while the app runs, also on other Spaces, where the Accessibility API does not list
+    /// the window; it changes when the app relaunches. Missing in layouts saved before.
+    var windowNumber: UInt32? = nil
 
     var frame: CGRect {
         get { CGRect(x: x, y: y, width: width, height: height) }
@@ -54,6 +58,12 @@ struct MonitorSetRecord: Codable, Identifiable {
     /// key). Such desks are pruned to the most recent few; the mark is cleared once the user
     /// comes back to the desk or names it, which makes it a desk of their own.
     var seededFrom: String? = nil
+    /// Set when the user froze this layout: it is then kept exactly as frozen. Capture no
+    /// longer changes it, restore puts windows back to it, and saved windows that are not
+    /// open are skipped instead of holding a restore open.
+    var frozenAt: Date? = nil
+
+    var isFrozen: Bool { frozenAt != nil }
 
     /// Human label like "DELL U2720Q + LG HDR 4K".
     var label: String {
@@ -136,6 +146,8 @@ final class LayoutStore {
     static let staleAfter: TimeInterval = 30 * 24 * 60 * 60
 
     private static func pruned(_ record: MonitorSetRecord) -> MonitorSetRecord {
+        // A frozen layout is the user's explicit choice; it is never thinned out.
+        guard !record.isFrozen else { return record }
         var record = record
         let before = record.windows.count
         record.windows.removeAll { record.lastSeen.timeIntervalSince($0.updatedAt) > staleAfter }
@@ -170,6 +182,12 @@ final class LayoutStore {
             record.placement = placement ?? record.placement   // lid closed: keep what we knew
             record.lastSeen = Date()
 
+            // Frozen: the desk is still in use (lastSeen), but its windows stay as frozen.
+            guard !record.isFrozen else {
+                data.monitorSets[setKey] = record
+                return
+            }
+
             // Key by app + window index, which is how restore matches them back up.
             func slot(_ w: WindowLayout) -> String { "\(w.appBundleID)#\(w.windowIndex)" }
             var merged = record.windows
@@ -197,6 +215,36 @@ final class LayoutStore {
             }) else { return }
             record.windows[i].frame = frame
             record.windows[i].updatedAt = Date()
+            data.monitorSets[setKey] = record
+        }
+        save()
+    }
+
+    // MARK: - Freeze
+
+    /// Freeze the layout of a monitor set: replace its saved windows with exactly the ones on
+    /// screen now (no merge, so windows that are closed or gone are dropped) and stop capture
+    /// from changing it. Freezing again replaces the frozen layout.
+    func freeze(setKey: String, displays: [DisplayInfoRecord], placement: String?,
+                windows: [WindowLayout]) {
+        queue.sync {
+            var record = data.monitorSets[setKey]
+                ?? MonitorSetRecord(key: setKey, displays: displays, lastSeen: Date(), windows: [])
+            record.displays = displays
+            record.placement = placement ?? record.placement
+            record.lastSeen = Date()
+            record.windows = windows
+            record.frozenAt = Date()
+            data.monitorSets[setKey] = record
+        }
+        save()
+    }
+
+    /// Back to continuous capture. The frozen windows stay as the starting point.
+    func unfreeze(setKey: String) {
+        queue.sync {
+            guard var record = data.monitorSets[setKey] else { return }
+            record.frozenAt = nil
             data.monitorSets[setKey] = record
         }
         save()

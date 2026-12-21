@@ -69,7 +69,7 @@ enum LayoutRestorer {
         let restorable = record.windows.filter {
             displaysByUUID[$0.displayUUID] != nil && !excluded.contains($0.appBundleID)
         }
-        let assignment = LayoutMatcher.match(restorable, to: live)
+        let assignment = LayoutMatcher.match(restorable, to: live, alive: WindowManager.aliveWindowNumbers())
 
         // Retry passes are usually no-ops; log those as one line so real events stay visible.
         var details: [String] = []
@@ -189,7 +189,7 @@ enum LayoutRestorer {
         let displaysByUUID = Dictionary(uniqueKeysWithValues: displays.map { ($0.uuid, $0) })
         let saved = record.windows.filter { $0.appBundleID == bundleID && displaysByUUID[$0.displayUUID] != nil }
         let live = WindowManager.currentWindows(bundleID: bundleID)
-        let assignment = LayoutMatcher.match(saved, to: live)
+        let assignment = LayoutMatcher.match(saved, to: live, alive: WindowManager.aliveWindowNumbers())
         let now = Date()
 
         for (i, layout) in saved.enumerated() {

@@ -68,7 +68,58 @@ final class LayoutCapturer {
 
         let now = Date()
         heldApps = heldApps.filter { $0.value > now }
-        let live = WindowManager.currentWindows().filter { heldApps[$0.appBundleID] == nil }
+        let layouts = snapshot(displays: displays, now: now, skipHeld: true)
+
+        guard !layouts.isEmpty else { return }
+
+        // Diff: skip the write if the layout is unchanged (ignore timestamps).
+        let hash = layouts.map { "\($0.appBundleID)\($0.windowIndex)\($0.displayUUID)\($0.x)\($0.y)\($0.width)\($0.height)" }
+            .joined().hashValue
+        // Skip unchanged snapshots, but still write about once a day: the write refreshes each
+        // window's "last seen" time, which is what keeps a window that simply never moves from
+        // being mistaken for a closed one by the 30-day cleanup.
+        guard hash != lastSnapshotHash || Date().timeIntervalSince(lastWrite) > 24 * 60 * 60 else { return }
+        lastSnapshotHash = hash
+        lastWrite = Date()
+
+        let frozen = LayoutStore.shared.record(for: setKey)?.isFrozen == true
+        LayoutStore.shared.upsert(
+            setKey: setKey,
+            displays: DisplayInfo.records(for: displays),
+            placement: DisplayInfo.placement(of: displays),
+            windows: layouts
+        )
+        if !frozen {
+            Log.write("captured \(layouts.count) window(s) for \(managed.map { $0.localizedName }.joined(separator: " + "))")
+        }
+    }
+
+    /// Freeze what is on screen now as the layout of the connected displays. Unlike capture
+    /// this runs regardless of a pending restore: the user decides that this is the layout.
+    /// - Returns: the number of windows frozen, nil if nothing could be read.
+    @discardableResult
+    func freezeNow() -> Int? {
+        guard AXIsProcessTrusted() else { return nil }
+        let displays = DisplayInfo.liveDisplays()
+        let setKey = DisplayInfo.monitorSetKey(for: displays)
+        guard !setKey.isEmpty else { return nil }
+        let layouts = snapshot(displays: displays, now: Date(), skipHeld: false)
+        guard !layouts.isEmpty else { return nil }
+        LayoutStore.shared.freeze(
+            setKey: setKey,
+            displays: DisplayInfo.records(for: displays),
+            placement: DisplayInfo.placement(of: displays),
+            windows: layouts
+        )
+        lastSnapshotHash = 0
+        let names = DisplayInfo.managedDisplays(displays).map { $0.localizedName }.joined(separator: " + ")
+        Log.write("FROZE \(layouts.count) window(s) for \(names) key=\(setKey.prefix(8))")
+        return layouts.count
+    }
+
+    /// Every window the Accessibility API shows now, as layout entries.
+    private func snapshot(displays: [LiveDisplay], now: Date, skipHeld: Bool) -> [WindowLayout] {
+        let live = WindowManager.currentWindows().filter { !skipHeld || heldApps[$0.appBundleID] == nil }
         var layouts: [WindowLayout] = []
 
         // Every window on every display belongs to this layout, the laptop screen included:
@@ -88,28 +139,10 @@ final class LayoutCapturer {
                 x: win.frame.origin.x - disp.bounds.origin.x,
                 y: win.frame.origin.y - disp.bounds.origin.y,
                 width: win.frame.size.width, height: win.frame.size.height,
-                updatedAt: now
+                updatedAt: now,
+                windowNumber: win.windowNumber
             ))
         }
-
-        guard !layouts.isEmpty else { return }
-
-        // Diff: skip the write if the layout is unchanged (ignore timestamps).
-        let hash = layouts.map { "\($0.appBundleID)\($0.windowIndex)\($0.displayUUID)\($0.x)\($0.y)\($0.width)\($0.height)" }
-            .joined().hashValue
-        // Skip unchanged snapshots, but still write about once a day: the write refreshes each
-        // window's "last seen" time, which is what keeps a window that simply never moves from
-        // being mistaken for a closed one by the 30-day cleanup.
-        guard hash != lastSnapshotHash || Date().timeIntervalSince(lastWrite) > 24 * 60 * 60 else { return }
-        lastSnapshotHash = hash
-        lastWrite = Date()
-
-        LayoutStore.shared.upsert(
-            setKey: setKey,
-            displays: DisplayInfo.records(for: displays),
-            placement: DisplayInfo.placement(of: displays),
-            windows: layouts
-        )
-        Log.write("captured \(layouts.count) window(s) for \(managed.map { $0.localizedName }.joined(separator: " + "))")
+        return layouts
     }
 }

@@ -10,7 +10,14 @@ struct LiveWindow {
     var title: String
     var index: Int          // Index within the app's window list.
     var frame: CGRect       // AX global coords (top-left origin).
+    var windowNumber: CGWindowID? = nil   // Window server number; nil if it could not be read.
 }
+
+/// The window server number behind an Accessibility window element. Private, but stable for
+/// years and used by most window managers (Rectangle, AltTab, Amethyst); there is no public
+/// way to connect an AX window to its `CGWindowID`.
+@_silgen_name("_AXUIElementGetWindow")
+private func _AXUIElementGetWindow(_ element: AXUIElement, _ id: UnsafeMutablePointer<CGWindowID>) -> AXError
 
 /// Reads and repositions other applications' windows via the Accessibility API.
 /// All coordinates are AX global (top-left origin), matching `CGDisplayBounds`.
@@ -62,11 +69,29 @@ enum WindowManager {
                     pid: app.processIdentifier,
                     title: title,
                     index: idx,
-                    frame: frame
+                    frame: frame,
+                    windowNumber: windowNumber(of: win)
                 ))
             }
         }
         return result
+    }
+
+    // MARK: Window numbers
+
+    static func windowNumber(of window: AXUIElement) -> CGWindowID? {
+        var id: CGWindowID = 0
+        guard _AXUIElementGetWindow(window, &id) == .success, id != 0 else { return nil }
+        return id
+    }
+
+    /// Numbers of every window that exists now, on every Space. The Accessibility API only
+    /// lists windows on the Spaces being shown; the window server lists them all. A saved
+    /// window whose number is in here is open, just not visible to us at the moment.
+    static func aliveWindowNumbers() -> Set<UInt32> {
+        guard let info = CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID) as? [[String: Any]]
+        else { return [] }
+        return Set(info.compactMap { ($0[kCGWindowNumber as String] as? NSNumber)?.uint32Value })
     }
 
     // MARK: Frame read/write

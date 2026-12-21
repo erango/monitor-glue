@@ -39,6 +39,25 @@ struct MenuBarContent: View {
         .keyboardShortcut("r")
         .disabled(!canRestore)
 
+        // Freeze: the windows on screen become the layout, and stay it until frozen again.
+        Button {
+            model.freeze()
+        } label: {
+            Label(model.currentSetFrozenAt == nil ? "Freeze Layout" : "Freeze Again",
+                  systemImage: "snowflake")
+        }
+        .keyboardShortcut("f")
+        .disabled(!canRestore)
+
+        if model.currentSetFrozenAt != nil {
+            Button {
+                model.unfreeze()
+            } label: {
+                Label("Unfreeze", systemImage: "drop")
+            }
+            .disabled(!canRestore)
+        }
+
         Button {
             openWindow(id: "manager")
             NSApp.activate(ignoringOtherApps: true)
@@ -122,6 +141,9 @@ struct MenuBarContent: View {
             }
             if !model.currentSetLabel.isEmpty {
                 Text("\(model.currentSetLabel) · \(model.currentSetWindowCount) window\(model.currentSetWindowCount == 1 ? "" : "s")")
+            }
+            if let frozenAt = model.currentSetFrozenAt {
+                Text("Frozen \(frozenAt.formatted(date: .abbreviated, time: .shortened))")
             }
         } else {
             Label {
